@@ -84,6 +84,7 @@ export interface SessionConfig {
   runDir: string;
   persist: boolean;
   resume?: string;
+  fork?: boolean;
 }
 
 export interface RunRequest {
@@ -137,7 +138,7 @@ export class ClaudeSession {
     this.toolsKey = toolsKey(config.tools);
     this.model = config.model;
     this.reasoning = config.reasoning;
-    this.claudeSessionId = config.resume ?? randomUUID();
+    this.claudeSessionId = config.resume && !config.fork ? config.resume : randomUUID();
     const command = resolveClaude();
     this.runDir = path.join(config.runDir, randomUUID());
     mkdirSync(this.runDir, { recursive: true, mode: 0o700 });
@@ -159,8 +160,15 @@ export class ClaudeSession {
       "--allowedTools", `mcp__${MCP_SERVER}`,
       "--permission-mode", "dontAsk",
       "--setting-sources", "",
+      "--disable-slash-commands",
       ...(config.reasoning ? ["--effort", effortFor(config.reasoning)] : ["--thinking=disabled"]),
-      ...(config.persist ? (config.resume ? ["--resume", config.resume] : ["--session-id", this.claudeSessionId]) : ["--no-session-persistence"]),
+      ...(config.persist
+        ? config.resume
+          ? config.fork
+            ? ["--resume", config.resume, "--fork-session", "--session-id", this.claudeSessionId]
+            : ["--resume", config.resume]
+          : ["--session-id", this.claudeSessionId]
+        : ["--no-session-persistence"]),
     ];
     try {
       this.cli = new ClaudeCli(command, args, config.cwd, (message) => this.handle(message), (request) => this.control(request), (reason) => this.fail(reason));

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5
+
+Token efficiency and session forking:
+
+- Forking or cloning a session in Pi (`/fork`, `/clone`, or `pi --fork`) now forks the parent's Claude Code session with `--resume <parent> --fork-session --session-id <child>` instead of replaying the transcript into a cold session.
+- Background tasks, fork subagents, slash commands, auto-memory, cron, file checkpointing, workflows, and feedback surveys are now disabled in the Claude process environment (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_FORK_SUBAGENT=0`, `--disable-slash-commands`), preventing background `agent_summary` calls from resending full transcripts every 30 seconds. Explicit `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` and `CLAUDE_CODE_FORK_SUBAGENT` values in your environment are respected.
+- `PI_CLAUDE_BRIDGE_DEBUG=1` now logs the estimated payload token count on every turn and marks forked session resumes with `resume <id> (fork)`.
+- Added a "Token efficiency & subagents" section to the README.
+
 ## 0.1.4
 
 Security fixes:

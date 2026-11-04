@@ -71,6 +71,13 @@ if (role === "resume") {
   process.exit(0);
 }
 
+if (role === "fork") {
+  const session = await open(SessionManager.forkFrom(process.argv[4], project, sessionDir));
+  await session.prompt("after fork");
+  console.log(`ANSWER ${JSON.stringify(answer(session))}`);
+  process.exit(0);
+}
+
 if (role === "hang") {
   const session = await open(SessionManager.inMemory(project));
   session.prompt("HANG").catch(() => undefined);
@@ -102,6 +109,7 @@ if (!role) {
     const first = starts()[0];
     check("finds claude on PATH and skips a folder named claude", Boolean(first), entries());
     check("keeps API keys and entrypoint overrides away from claude", first?.apiKey === null && first?.entrypoint === null, first);
+    check("disables background tasks and fork subagents by default", first?.disableBgTasks === "1" && first?.forkSubagent === "0" && first?.args.includes("--disable-slash-commands"), first);
 
     await session.prompt("READ note.txt");
     check("tool call runs through Pi", answer(session).text === "GOT:smoke-secret", answer(session));
@@ -122,6 +130,12 @@ if (!role) {
     const line = restarted.stdout.split("\n").find((entry) => entry.startsWith("ANSWER "));
     const resumed = starts().at(-1);
     check("restart resumes the saved Claude session", line && JSON.parse(line.slice(7)).text === "ECHO:after restart" && resumed?.args.includes("--resume"), { stdout: restarted.stdout, stderr: restarted.stderr.slice(-1500) });
+    for (const entry of starts()) if (alive(entry.pid)) process.kill(entry.pid);
+
+    const forked = spawnSync(process.execPath, [script, "fork", work, file], { encoding: "utf8", timeout: 60_000 });
+    const forkLine = forked.stdout.split("\n").find((entry) => entry.startsWith("ANSWER "));
+    const forkStart = starts().at(-1);
+    check("fork resumes parent Claude session with --fork-session", forkLine && JSON.parse(forkLine.slice(7)).text === "ECHO:after fork" && forkStart?.args.includes("--resume") && forkStart?.args.includes("--fork-session"), { stdout: forked.stdout, stderr: forked.stderr.slice(-1500), args: forkStart?.args });
     for (const entry of starts()) if (alive(entry.pid)) process.kill(entry.pid);
 
     const hang = spawn(process.execPath, [script, "hang", work], { stdio: "ignore" });

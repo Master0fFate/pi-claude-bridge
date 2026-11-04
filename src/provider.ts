@@ -35,12 +35,14 @@ interface SavedSession {
   claudeSessionId: string;
   promptLines?: string[];
   known: string[];
+  fork?: boolean;
 }
 
 type ConversationMessage = Exclude<Message, { role: "system" }>;
 
 const sessions = new Map<string, ClaudeSession>();
 const idleTimers = new Map<string, NodeJS.Timeout>();
+const parentSessions = new Map<string, string>();
 
 const fingerprint = (message: ConversationMessage) =>
   message.role === "toolResult" ? `t:${message.toolCallId}` : `${message.role === "user" ? "u" : "a"}:${message.timestamp}`;
@@ -86,6 +88,7 @@ function readSaved(key: string): SavedSession | undefined {
     const saved = JSON.parse(readFileSync(savedFile(key), "utf8")) as Partial<SavedSession>;
     if (typeof saved.claudeSessionId !== "string" || !SESSION_ID.test(saved.claudeSessionId) || !stringList(saved.known)) return undefined;
     if (saved.promptLines !== undefined && !stringList(saved.promptLines)) return undefined;
+    if (saved.fork !== undefined && typeof saved.fork !== "boolean") return undefined;
     return saved as SavedSession;
   } catch {
     return undefined;
@@ -181,12 +184,34 @@ function evictOverflow(keep: string) {
   }
 }
 
+function deliveryTokens(delivery: Delivery, includeSetup = false, systemPrompt = "", tools: unknown[] = []): number {
+  const setupChars = includeSetup ? systemPrompt.length + JSON.stringify(tools).length : 0;
+  if (delivery.kind === "input") {
+    const textChars = delivery.blocks.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 0), 0);
+    const images = delivery.blocks.filter((block) => block.type === "image").length;
+    return Math.ceil((setupChars + textChars) / CHARS_PER_TOKEN) + IMAGE_TOKENS * images;
+  }
+  const parts = [...delivery.results.flatMap((result) => result.content), ...delivery.users.flatMap(userBlocks)];
+  const textChars =
+    (delivery.note?.length ?? 0) +
+    parts.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0);
+  const images = parts.filter((part) => part.type === "image").length;
+  return Math.ceil((setupChars + textChars) / CHARS_PER_TOKEN) + IMAGE_TOKENS * images;
+}
+
 function assertFits(model: Model<Api>, systemPrompt: string, tools: unknown[], delivery: Delivery) {
-  const blocks = delivery.kind === "input" ? delivery.blocks : [];
-  const chars = systemPrompt.length + JSON.stringify(tools).length + blocks.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 0), 0);
-  const tokens = Math.ceil(chars / CHARS_PER_TOKEN) + IMAGE_TOKENS * blocks.filter((block) => block.type === "image").length;
+  const tokens = deliveryTokens(delivery, true, systemPrompt, tools);
   const limit = model.contextWindow - RESERVE_TOKENS;
   if (tokens > limit) throw new Error(`Prompt is too long: about ${tokens} tokens, and a new Claude session takes at most ${limit}. Compact the conversation to continue.`);
+}
+
+function parentState(key: string): SavedSession | undefined {
+  const parentKey = parentSessions.get(key);
+  if (!parentKey) return undefined;
+  parentSessions.delete(key);
+  const live = sessions.get(parentKey);
+  const saved = live && !live.broken ? snapshot(live) : readSaved(parentKey);
+  return saved ? { ...saved, fork: true } : undefined;
 }
 
 function resumable(saved: SavedSession | undefined, conversation: ConversationMessage[]) {
@@ -209,8 +234,9 @@ async function prepare(model: Model<Api>, context: TranscriptContext, options: S
     const delta = deltaAfter(existing.known, conversation);
     const delivery = delta && deliveryFor(existing.state, existing.pendingIds, delta);
     if (delta && delivery) {
-      debug(`reuse ${key}: sending ${delta.length} new message(s)`);
-      return { key, session: existing, tools, delivery: withNote(delivery, promptNote(existing, systemPrompt)), sent: delta };
+      const finalDelivery = withNote(delivery, promptNote(existing, systemPrompt));
+      debug(`reuse ${key}: sending ${delta.length} new message(s) (~${deliveryTokens(finalDelivery)} tokens)`);
+      return { key, session: existing, tools, delivery: finalDelivery, sent: delta };
     }
     debug(`reset ${key}: history changed`);
   } else if (existing) {
@@ -221,18 +247,19 @@ async function prepare(model: Model<Api>, context: TranscriptContext, options: S
 
   mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
   const base = { systemPrompt, tools, model: model.id, reasoning: options?.reasoning, cwd: WORK_DIR, runDir: RUN_DIR, persist: Boolean(key) };
-  const saved = key ? readSaved(key) : undefined;
+  const saved = key ? (readSaved(key) ?? parentState(key)) : undefined;
   const resume = key ? resumable(saved, conversation) : undefined;
   if (key && saved && resume) {
-    debug(`resume ${key}: sending ${resume.delta.length} new message(s)`);
-    const session = new ClaudeSession({ ...base, resume: saved.claudeSessionId });
+    const session = new ClaudeSession({ ...base, resume: saved.claudeSessionId, fork: saved.fork });
     session.known = [...saved.known];
     for (const hash of saved.promptLines ?? []) session.promptSeen.add(hash);
-    return { key, session, tools, delivery: withNote(resume.delivery, promptNote(session, systemPrompt)), sent: resume.delta };
+    const finalDelivery = withNote(resume.delivery, promptNote(session, systemPrompt));
+    debug(`resume ${key}${saved.fork ? " (fork)" : ""}: sending ${resume.delta.length} new message(s) (~${deliveryTokens(finalDelivery)} tokens)`);
+    return { key, session, tools, delivery: finalDelivery, sent: resume.delta };
   }
   const delivery = bootstrap(conversation);
   assertFits(model, systemPrompt, tools, delivery);
-  debug(`fresh ${key ?? "one-shot"}: sending ${conversation.length} message(s)`);
+  debug(`fresh ${key ?? "one-shot"}: sending ${conversation.length} message(s) (~${deliveryTokens(delivery, true, systemPrompt, tools)} tokens)`);
   const session = new ClaudeSession(base);
   for (const line of promptLines(systemPrompt)) session.promptSeen.add(lineHash(line));
   session.lastSystemPrompt = systemPrompt;
@@ -296,6 +323,16 @@ export function streamClaudeBridge(model: Model<Api>, context: TranscriptContext
 export function closeSession(key: string) {
   clearTimeout(idleTimers.get(key));
   idleTimers.delete(key);
+  parentSessions.delete(key);
   sessions.get(key)?.close();
   sessions.delete(key);
+}
+
+export function linkParentSession(childKey: string, parentKey: string) {
+  if (!childKey || !parentKey || childKey === parentKey) return;
+  parentSessions.set(childKey, parentKey);
+  if (readSaved(childKey)) return;
+  const live = sessions.get(parentKey);
+  const saved = live && !live.broken ? snapshot(live) : readSaved(parentKey);
+  if (saved) writeSaved(childKey, { ...saved, fork: true });
 }

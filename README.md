@@ -12,7 +12,7 @@ One long-lived Claude Code session per Pi session. Only new input goes over the 
 [![Claude Code](https://img.shields.io/badge/claude%20code-2.1-D97757.svg)](https://claude.com/claude-code)
 ![Windows | macOS | Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
 
-[Quick start](#quick-start) · [Tutorials](#tutorials) · [Models](#models) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Tutorials](#tutorials) · [Models](#models) · [Configuration](#configuration) · [Token efficiency & subagents](#token-efficiency--subagents) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -164,16 +164,17 @@ git diff | pi --print --model claude-bridge/claude-haiku-5-5 "Review this change
 Set `PI_CLAUDE_BRIDGE_DEBUG=1` to log one line per model call to stderr:
 
 ```text
-[claude-bridge] fresh 0193…: sending 1 message(s)
-[claude-bridge] reuse 0193…: sending 1 new message(s)
-[claude-bridge] resume 0193…: sending 1 new message(s)
+[claude-bridge] fresh 0193…: sending 1 message(s) (~320 tokens)
+[claude-bridge] reuse 0193…: sending 1 new message(s) (~12 tokens)
+[claude-bridge] resume 0193…: sending 1 new message(s) (~14 tokens)
+[claude-bridge] resume 0194… (fork): sending 1 new message(s) (~18 tokens)
 ```
 
 | Decision | Meaning |
 |---|---|
 | `fresh` | First call of a session. The conversation so far is sent once. |
 | `reuse` | The live Claude session continues. Only new input is sent. |
-| `resume` | Pi restarted, or the Claude process was closed. The saved Claude session is resumed. Only new input is sent. |
+| `resume` | Pi restarted, the Claude process was closed, or a forked session inherited its parent's Claude transcript (`resume … (fork)`). Only new input is sent. |
 | `reset` | Pi rewrote history (see [When the conversation is sent again](#when-the-conversation-is-sent-again)). |
 
 ### Prove it on your machine
@@ -229,11 +230,35 @@ All other settings are optional environment variables.
 | `PI_CLAUDE_BRIDGE_IDLE_MS` | `1800000` (30 min) | Close a Claude process after this long without a model call. A process that waits for tool results stays open. |
 | `PI_CLAUDE_BRIDGE_MAX_SESSIONS` | `4` | Live Claude processes kept at once |
 | `PI_CLAUDE_BRIDGE_HOME` | `~/.pi/agent/claude-bridge` | State folder: one small checkpoint file per Pi session, kept for 7 days |
-| `PI_CLAUDE_BRIDGE_DEBUG` | off | Log each call's decision to stderr |
+| `PI_CLAUDE_BRIDGE_DEBUG` | off | Log each call's decision and estimated payload tokens to stderr |
+| `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `1` (set by bridge) | Disable Claude Code background tasks and their periodic `agent_summary` calls |
+| `CLAUDE_CODE_FORK_SUBAGENT` | `0` (set by bridge) | Disable Claude Code background fork subagents |
 
 When `claude` is not on `PATH`, the bridge also looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin`, and on Windows `%APPDATA%\npm`. That covers desktop apps on macOS, which do not get your shell's `PATH`.
 
-The Claude process always uses your subscription login. The bridge removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_ENTRYPOINT`, and the Bedrock, Vertex, and Foundry switches from its environment, and turns off Claude Code's auto-compaction, telemetry, error reporting, auto-updater, and other non-essential traffic.
+The Claude process always uses your subscription login. The bridge removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_ENTRYPOINT`, and the Bedrock, Vertex, and Foundry switches from its environment, and turns off Claude Code's auto-compaction, background tasks, slash commands, auto-memory, file checkpointing, telemetry, error reporting, auto-updater, and other non-essential traffic.
+
+## Token efficiency & subagents
+
+Claude Code has a known token-burn issue when running background subagents ([anthropics/claude-code#105981](https://github.com/anthropics/claude-code/issues/105981), [#86879](https://github.com/anthropics/claude-code/issues/86879)):
+
+1. **Periodic `agent_summary` calls.** While a background subagent runs, Claude Code fires a timer roughly every 30 seconds that forks and resends the subagent's full transcript to the model with `skipCacheWrite: true` just to generate a 3–5 word UI progress label.
+2. **Cold subagent starts.** Spawning fresh, isolated subagents starts with a cold prompt cache or replays large uncached transcripts on every turn.
+
+### How `pi-claude-bridge` prevents this
+
+For sessions running through the bridge, these traps are disabled at multiple layers:
+
+- `agentProgressSummaries: false` and `promptSuggestions: false` are sent in the `initialize` control request.
+- Built-in Claude Code tools (`Task` / `Agent`), skills, and slash commands are disabled (`--tools ""`, `--disable-slash-commands`, `--setting-sources ""`), and permission requests are denied for anything outside `mcp__pi__*`.
+- The child environment defaults to `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `CLAUDE_CODE_FORK_SUBAGENT=0`, `DISABLE_NON_ESSENTIAL_MODEL_CALLS=1`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (you can override `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` or `CLAUDE_CODE_FORK_SUBAGENT` in your environment if needed).
+- When you fork or clone a session in Pi (`/fork`, `/clone`, or `pi --fork`), the bridge resumes the parent's Claude Code session with `--resume <parent> --fork-session --session-id <child>` instead of replaying the transcript from scratch, keeping the prompt cache warm.
+
+### Best practices
+
+- **Keep work in the main Pi session or use `/fork` / `/clone`.** Avoid spawning cold, stateless `pi --print` subprocesses in a loop for subtasks; each one starts a fresh session without shared state. Forking or continuing an existing Pi session reuses the warm Claude session cache.
+- **If you also run standalone `claude` in a terminal,** export `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and `CLAUDE_CODE_FORK_SUBAGENT=0` in your shell profile, or use `/fork` instead of background subagents. Users running standalone Claude Code under Bun also use the community `no-agent-summary.js` preload workaround to drop `agent_summary` requests before they leave the machine.
+- **Check with debug logging.** Run Pi with `PI_CLAUDE_BRIDGE_DEBUG=1` to see `fresh`, `reuse`, `resume`, or `resume (fork)` and the estimated token count sent on each turn.
 
 ## When the conversation is sent again
 

@@ -7,9 +7,17 @@ const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : u
 const record = (entry) => appendFileSync(process.env.FAKE_CLAUDE_LOG, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
 const projects = path.join(process.env.CLAUDE_CONFIG_DIR, "projects");
 const resume = option("--resume");
-const sessionId = resume ?? option("--session-id");
+const fork = args.includes("--fork-session");
+const sessionId = fork ? option("--session-id") ?? resume : resume ?? option("--session-id");
 
-record({ kind: "start", args, apiKey: process.env.ANTHROPIC_API_KEY ?? null, entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT ?? null });
+record({
+  kind: "start",
+  args,
+  apiKey: process.env.ANTHROPIC_API_KEY ?? null,
+  entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT ?? null,
+  disableBgTasks: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS ?? null,
+  forkSubagent: process.env.CLAUDE_CODE_FORK_SUBAGENT ?? null,
+});
 if (resume && !(existsSync(projects) && readdirSync(projects).some((dir) => existsSync(path.join(projects, dir, `${resume}.jsonl`))))) {
   process.stderr.write(`No conversation found with session ID: ${resume}\n`);
   process.exit(1);

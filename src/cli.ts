@@ -12,7 +12,16 @@ const QUIET_ENV = {
   DISABLE_ERROR_REPORTING: "1",
   DISABLE_AUTOUPDATER: "1",
   DISABLE_AUTO_COMPACT: "1",
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+  CLAUDE_CODE_FORK_SUBAGENT: "0",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+  CLAUDE_CODE_DISABLE_CRON: "1",
+  CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+  CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: "1",
+  CLAUDE_CODE_DISABLE_WORKFLOWS: "1",
 };
+const PASSTHROUGH_ENV = ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "CLAUDE_CODE_FORK_SUBAGENT"];
 const CONTROL_TIMEOUT_MS = 60_000;
 
 const envValue = (env: NodeJS.ProcessEnv, name: string) => {
@@ -60,7 +69,12 @@ function childEnv(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (!STRIPPED_ENV.includes(key.toUpperCase())) env[key] = value;
   }
-  return { ...env, ...QUIET_ENV };
+  const merged: NodeJS.ProcessEnv = { ...env, ...QUIET_ENV };
+  for (const name of PASSTHROUGH_ENV) {
+    const value = envValue(process.env, name);
+    if (value !== undefined) merged[name] = value;
+  }
+  return merged;
 }
 
 const SHELL_UNSAFE = /["%\r\n]/;
