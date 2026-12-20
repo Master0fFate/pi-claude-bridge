@@ -39,7 +39,7 @@ const alive = (pid) => {
 };
 
 async function open(sessionManager) {
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false } });
   const agentDir = path.join(work, "agent");
   const resourceLoader = new DefaultResourceLoader({
     cwd: project,
@@ -89,6 +89,7 @@ if (!role) {
   mkdirSync(path.join(work, "decoy", "claude"), { recursive: true });
   mkdirSync(binDir, { recursive: true });
   writeFileSync(path.join(project, "note.txt"), "smoke-secret");
+  writeFileSync(path.join(project, "pixel.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
   const fake = path.join(root, "scripts", "smoke", "fake-claude.mjs");
   if (windows) writeFileSync(path.join(binDir, "claude.cmd"), `@echo off\r\n"${process.execPath}" "${fake}" %*\r\n`);
   else {
@@ -124,6 +125,51 @@ if (!role) {
     await slow.catch(() => undefined);
     await session.prompt("after abort");
     check("abort, then continue in the same process", answer(session).text === "ECHO:after abort" && starts().length === 1, { answer: answer(session), processes: starts().length });
+
+    const usage = session.messages.findLast((entry) => entry.role === "assistant")?.usage;
+    check("usage is the provider's per-request report, not a running sum", usage?.input === 3 && usage?.cacheRead === 1000 && usage?.cacheWrite === 0 && usage?.output === 5, usage);
+
+    const userEntries = () => entries().filter((entry) => entry.kind === "user");
+    const lost = await open(SessionManager.create(project, sessionDir));
+    await lost.prompt("first in second session");
+    const lostStarts = starts().length;
+    await lost.prompt("READDIE note.txt");
+    const died = entries().some((entry) => entry.kind === "die");
+    const afterDie = userEntries().at(-1);
+    const resumeStart = starts().at(-1);
+    check(
+      "a Claude process lost during a tool call resumes its own session with only the tool result",
+      died && starts().length === lostStarts + 1 && resumeStart?.args.includes("--resume") && afterDie?.resumed && afterDie.all.includes("smoke-secret") && !afterDie.all.includes("<previous_conversation>") && !afterDie.all.includes("first in second session"),
+      { died, processes: starts().length - lostStarts, answer: answer(lost), log: readFileSync(path.join(work, "bridge", "bridge.log"), "utf8").slice(-1200) },
+    );
+    await lost.prompt("after lost process");
+    check("the resumed process is reused for the next turn", userEntries().at(-1)?.text === "after lost process" && starts().length === lostStarts + 1, { processes: starts().length - lostStarts });
+
+    await lost.prompt("READDIE pixel.png");
+    const imageResume = userEntries().at(-1);
+    check("an image returned by a tool survives a process restart", imageResume?.resumed && imageResume.images === 1, imageResume);
+
+    await lost.prompt(`what is in "${path.join(project, "pixel.png")}" ?`);
+    check("an image referenced by a quoted absolute path is attached", userEntries().at(-1)?.images === 1, userEntries().at(-1));
+    await lost.prompt(`and ${path.join(project, "pixel.png").replaceAll(" ", "\\ ")} again`);
+    check("an image referenced by a shell-escaped path is attached", userEntries().at(-1)?.images === 1, userEntries().at(-1));
+    await lost.prompt("no image here, only /nonexistent/file.png");
+    check("a missing image path is left as text", userEntries().at(-1)?.images === 0, userEntries().at(-1));
+
+    const sessionStarts = () => starts().filter((entry) => !entry.args.includes("--no-session-persistence")).length;
+    const beforeCompact = sessionStarts();
+    await lost.compact();
+    await lost.prompt("after compaction");
+    const compactStarts = sessionStarts() - beforeCompact;
+    await lost.prompt("after compaction again");
+    check(
+      "compaction starts one new Claude session, then reuses it",
+      userEntries().at(-1)?.text === "after compaction again" && sessionStarts() - beforeCompact === 1,
+      { compactStarts, log: readFileSync(path.join(work, "bridge", "bridge.log"), "utf8").slice(-1500) },
+    );
+
+    const log = readFileSync(path.join(work, "bridge", "bridge.log"), "utf8");
+    check("the bridge log records why a process was started or resumed", /resume /.test(log) && /fresh /.test(log) && /reuse /.test(log), log.slice(-1500));
 
     const file = session.sessionManager.getSessionFile();
     const restarted = spawnSync(process.execPath, [script, "resume", work, file], { encoding: "utf8", timeout: 60_000 });

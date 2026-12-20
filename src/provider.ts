@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -16,9 +16,9 @@ import {
   type TranscriptContext,
   type UserMessage,
 } from "@earendil-works/pi-ai";
-import { transcriptBlocks, userBlocks } from "./convert.js";
+import { continuationBlocks, transcriptBlocks, userBlocks } from "./convert.js";
 import { claudeSessionExists } from "./cli.js";
-import { ClaudeSession, debug, type Delivery } from "./session.js";
+import { ClaudeSession, debug, setLogSink, type Delivery } from "./session.js";
 
 const IDLE_MS = Number(process.env.PI_CLAUDE_BRIDGE_IDLE_MS) || 30 * 60 * 1000;
 const MAX_SESSIONS = Number(process.env.PI_CLAUDE_BRIDGE_MAX_SESSIONS) || 4;
@@ -27,6 +27,8 @@ const HOME = process.env.PI_CLAUDE_BRIDGE_HOME || path.join(os.homedir(), ".pi",
 const WORK_DIR = path.join(HOME, "work");
 const RUN_DIR = path.join(HOME, "run");
 const SAVED_DIR = path.join(HOME, "sessions");
+const LOG_FILE = path.join(HOME, "bridge.log");
+const LOG_MAX_BYTES = 1024 * 1024;
 const CHARS_PER_TOKEN = 4;
 const IMAGE_TOKENS = 1_200;
 const RESERVE_TOKENS = 16_384;
@@ -41,6 +43,20 @@ interface SavedSession {
 type ConversationMessage = Exclude<Message, { role: "system" }>;
 
 const sessions = new Map<string, ClaudeSession>();
+
+function record(line: string) {
+  debug(line);
+  try {
+    mkdirSync(HOME, { recursive: true, mode: 0o700 });
+    const size = statSync(LOG_FILE, { throwIfNoEntry: false })?.size ?? 0;
+    if (size > LOG_MAX_BYTES) renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    appendFileSync(LOG_FILE, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 });
+  } catch {
+    return;
+  }
+}
+
+setLogSink(record);
 const idleTimers = new Map<string, NodeJS.Timeout>();
 const parentSessions = new Map<string, string>();
 
@@ -164,7 +180,7 @@ function scheduleIdleClose(key: string, session: ClaudeSession) {
   clearTimeout(idleTimers.get(key));
   const timer = setTimeout(() => {
     if (sessions.get(key) !== session || session.state !== "idle") return;
-    debug(`closing idle session ${key}`);
+    record(`closing idle session ${key}`);
     session.close();
     sessions.delete(key);
     idleTimers.delete(key);
@@ -218,8 +234,9 @@ function resumable(saved: SavedSession | undefined, conversation: ConversationMe
   if (!saved) return undefined;
   const delta = deltaAfter(saved.known, conversation);
   if (!delta) return undefined;
-  const delivery = deliveryFor("idle", [], delta) ?? bootstrap(delta);
-  return claudeSessionExists(saved.claudeSessionId) ? { delivery, delta } : undefined;
+  if (!claudeSessionExists(saved.claudeSessionId)) return undefined;
+  const delivery: Delivery = deliveryFor("idle", [], delta) ?? { kind: "input", blocks: continuationBlocks(delta) };
+  return { delivery, delta };
 }
 
 async function prepare(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined) {
@@ -235,12 +252,14 @@ async function prepare(model: Model<Api>, context: TranscriptContext, options: S
     const delivery = delta && deliveryFor(existing.state, existing.pendingIds, delta);
     if (delta && delivery) {
       const finalDelivery = withNote(delivery, promptNote(existing, systemPrompt));
-      debug(`reuse ${key}: sending ${delta.length} new message(s) (~${deliveryTokens(finalDelivery)} tokens)`);
+      record(`reuse ${key}: sending ${delta.length} new message(s) (~${deliveryTokens(finalDelivery)} tokens)`);
       return { key, session: existing, tools, delivery: finalDelivery, sent: delta };
     }
-    debug(`reset ${key}: history changed`);
+    record(`reset ${key}: ${delta ? `cannot deliver ${delta.map((message) => message.role).join(",") || "nothing"} while ${existing.state}` : "history changed"}`);
   } else if (existing) {
-    debug(`reset ${key}: ${existing.broken ? "previous error" : "session closed"}`);
+    record(`reset ${key}: ${existing.broken ? "previous error" : "session closed"}`);
+  } else if (key) {
+    record(`no live process for ${key}`);
   }
   existing?.close();
   if (key) sessions.delete(key);
@@ -254,19 +273,19 @@ async function prepare(model: Model<Api>, context: TranscriptContext, options: S
     session.known = [...saved.known];
     for (const hash of saved.promptLines ?? []) session.promptSeen.add(hash);
     const finalDelivery = withNote(resume.delivery, promptNote(session, systemPrompt));
-    debug(`resume ${key}${saved.fork ? " (fork)" : ""}: sending ${resume.delta.length} new message(s) (~${deliveryTokens(finalDelivery)} tokens)`);
+    record(`resume ${key}${saved.fork ? " (fork)" : ""} ${saved.claudeSessionId}: sending ${resume.delta.length} new message(s) (~${deliveryTokens(finalDelivery)} tokens)`);
     return { key, session, tools, delivery: finalDelivery, sent: resume.delta };
   }
   const delivery = bootstrap(conversation);
   assertFits(model, systemPrompt, tools, delivery);
-  debug(`fresh ${key ?? "one-shot"}: sending ${conversation.length} message(s) (~${deliveryTokens(delivery, true, systemPrompt, tools)} tokens)`);
+  record(`fresh ${key ?? "one-shot"}${key ? (saved ? " (saved session does not match this history)" : " (no saved session)") : ""}: sending ${conversation.length} message(s) (~${deliveryTokens(delivery, true, systemPrompt, tools)} tokens)`);
   const session = new ClaudeSession(base);
   for (const line of promptLines(systemPrompt)) session.promptSeen.add(lineHash(line));
   session.lastSystemPrompt = systemPrompt;
   return { key, session, tools, delivery, sent: conversation };
 }
 
-async function respond(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, output: AssistantMessage) {
+async function respond(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, output: AssistantMessage, retried = false): Promise<void> {
   const { key, session, tools, delivery, sent } = await prepare(model, context, options);
   if (key) {
     sessions.set(key, session);
@@ -277,11 +296,23 @@ async function respond(model: Model<Api>, context: TranscriptContext, options: S
   await session.syncTools(tools);
   const checkpoint = session.known.length;
   session.known.push(...sent.map(fingerprint));
+  let outcome: "done" | "lost";
   try {
-    await session.run({ output, stream, model, reasoning: options?.reasoning, signal: options?.signal, delivery });
+    outcome = await session.run({ output, stream, model, reasoning: options?.reasoning, signal: options?.signal, delivery });
   } catch (error) {
     session.known.length = checkpoint;
     throw error;
+  }
+  if (outcome === "lost") {
+    session.known.length = checkpoint;
+    session.close();
+    if (key) {
+      sessions.delete(key);
+      if (checkpoint) writeSaved(key, snapshot(session));
+    }
+    record(`lost ${key ?? "one-shot"} ${session.claudeSessionId} before it answered${retried ? "" : "; retrying"}`);
+    if (retried || options?.signal?.aborted) throw new Error("The Claude process exited before answering.");
+    return respond(model, context, options, stream, output, true);
   }
   if (!unfinished(output)) session.known.push(fingerprint(output));
   if (!key) {
@@ -291,10 +322,10 @@ async function respond(model: Model<Api>, context: TranscriptContext, options: S
   if (session.broken) {
     session.close();
     sessions.delete(key);
-    writeSaved(key, snapshot(session, session.known.slice(0, checkpoint)));
+    writeSaved(key, snapshot(session, unfinished(output) ? session.known.slice(0, checkpoint) : session.known));
     return;
   }
-  if (session.state === "idle") writeSaved(key, snapshot(session));
+  if (session.state === "idle" || session.state === "awaiting_tools") writeSaved(key, snapshot(session));
   scheduleIdleClose(key, session);
 }
 

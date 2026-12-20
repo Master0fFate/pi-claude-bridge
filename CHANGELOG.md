@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.6
+
+Prompt cache and images:
+
+- The session checkpoint is now saved after every turn, including turns that end in a tool call. When the Claude process is lost between requests, the next request resumes the same Claude session with `--resume` and sends only the new messages, so the cached prompt prefix is reused instead of replaying the whole conversation into a new session.
+- A Claude process that exits before answering a request is resumed and the request is retried once, instead of failing the turn.
+- Images in replayed or resumed history are sent as images instead of the text `[image]`. The 20 most recent images are kept.
+- Image files referenced by absolute path in a message (`/path/shot.png`, `~/shot.png`, quoted or with `\ ` escaped spaces) are attached to the message.
+- Every fresh start, resume, reuse, reset and lost process is recorded with its reason in `bridge.log` in the bridge home folder (rotated at 1 MB).
+
 ## 0.1.5
 
 Token efficiency and session forking:
