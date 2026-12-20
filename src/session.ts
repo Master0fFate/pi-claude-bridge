@@ -27,6 +27,12 @@ export const debug = (line: string) => {
   if (debugEnabled) console.error(`[claude-bridge] ${line}`);
 };
 
+let sink: (line: string) => void = debug;
+
+export const setLogSink = (write: (line: string) => void) => {
+  sink = write;
+};
+
 const effortFor = (level: ThinkingLevel) => (level === "minimal" ? "low" : level);
 
 type StreamUsage = {
@@ -52,6 +58,7 @@ interface Turn {
   started: boolean;
   stopReason?: string;
   finish: () => void;
+  lost: () => void;
 }
 
 interface PendingCall {
@@ -184,15 +191,15 @@ export class ClaudeSession {
     return this.calls.filter((call) => !call.result).map((call) => call.id);
   }
 
-  async run(request: RunRequest): Promise<void> {
+  async run(request: RunRequest): Promise<"done" | "lost"> {
     this.lastUsed = Date.now();
     await this.ready;
-    if (this.state === "closed" || this.broken) throw new Error("The Claude session is no longer available.");
+    if (this.state === "closed" || this.broken) return "lost";
     if (request.delivery.kind === "input") {
       await this.settled();
       await this.applyModel(request.model.id, request.reasoning);
     }
-    await new Promise<void>((resolve) => {
+    return await new Promise<"done" | "lost">((resolve) => {
       const onAbort = () => this.abort();
       this.turn = {
         output: request.output,
@@ -202,7 +209,11 @@ export class ClaudeSession {
         started: false,
         finish: () => {
           request.signal?.removeEventListener("abort", onAbort);
-          resolve();
+          resolve("done");
+        },
+        lost: () => {
+          request.signal?.removeEventListener("abort", onAbort);
+          resolve("lost");
         },
       };
       this.state = "streaming";
@@ -351,9 +362,14 @@ export class ClaudeSession {
 
   private fail(text: string) {
     if (this.state === "closed") return;
-    debug(`session failed: ${text}`);
+    sink(`session ${this.claudeSessionId} failed: ${text}`);
     this.broken = true;
-    this.errorTurn(text);
+    const turn = this.turn;
+    if (turn && !turn.started && this.cli.exited) {
+      this.turn = null;
+      if (this.state === "streaming") this.state = "idle";
+      turn.lost();
+    } else this.errorTurn(text);
     this.settleAll(errorResult(text));
     this.turnOpen = false;
     this.releaseSettled();
@@ -388,7 +404,7 @@ export class ClaudeSession {
     const turn = this.turn;
     if (!turn) {
       if (event.type !== "message_start") return;
-      debug("orphan assistant message");
+      sink(`session ${this.claudeSessionId}: orphan assistant message`);
       this.broken = true;
       this.cli.request({ subtype: "interrupt" }).catch(() => undefined);
       return;

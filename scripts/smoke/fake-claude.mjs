@@ -68,6 +68,17 @@ async function reply(text, delayMs = 0) {
   return true;
 }
 
+async function readFileThenDie(file) {
+  const end = begin("tool_use");
+  event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_die_${messages}`, name: "mcp__pi__read", input: {} } });
+  event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: file }) } });
+  event({ type: "content_block_stop", index: 0 });
+  end();
+  await sleep(100);
+  record({ kind: "die" });
+  process.exit(0);
+}
+
 async function readFile(file) {
   const end = begin("tool_use");
   event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${messages}`, name: "mcp__pi__read", input: {} } });
@@ -81,9 +92,11 @@ async function readFile(file) {
 async function turn(content) {
   interrupted = false;
   const text = content.filter((block) => block.type === "text").at(-1)?.text ?? "";
-  record({ kind: "user", text });
+  const all = content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  const images = content.filter((block) => block.type === "image").length;
+  record({ kind: "user", text, all, images, resumed: Boolean(resume) });
   persist({ role: "user", text });
-  const done = text.startsWith("READ ") ? await readFile(text.slice(5)) : text === "SLOW" ? await reply("x".repeat(100), 100) : text === "HANG" ? await reply("h".repeat(10_000), 100) : await reply(`ECHO:${text}`);
+  const done = text.startsWith("READDIE ") ? await readFileThenDie(text.slice(8)) : text.startsWith("READ ") ? await readFile(text.slice(5)) : text === "SLOW" ? await reply("x".repeat(100), 100) : text === "HANG" ? await reply("h".repeat(10_000), 100) : await reply(`ECHO:${text}`);
   persist({ role: "assistant" });
   send({ type: "result", subtype: done ? "success" : "error_during_execution", is_error: false });
 }
